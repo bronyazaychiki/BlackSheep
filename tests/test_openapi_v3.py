@@ -4623,6 +4623,226 @@ async def test_spec_file_env_var_auto_saves_on_first_start(tmp_path, monkeypatch
     assert "/foxes" in _json.loads(docs._json_docs)["paths"]
 
 
+# ---------------------------------------------------------------------------
+# Tests for save_spec formats parameter
+# ---------------------------------------------------------------------------
+
+
+async def test_save_spec_formats_json_only(tmp_path):
+    """save_spec with formats=[Format.JSON] writes only the .json file."""
+    import json as _json
+
+    app = Application()
+
+    @app.router.get("/cats")
+    async def get_cats():
+        return []
+
+    docs = OpenAPIHandler(info=Info("Cats API", "1.0.0"))
+    docs.bind_app(app)
+    await app.start()
+
+    destination = str(tmp_path / "openapi.json")
+    docs.save_spec(destination, formats=[Format.JSON])
+
+    assert (tmp_path / "openapi.json").exists()
+    assert not (tmp_path / "openapi.yaml").exists()
+    assert "/cats" in _json.loads((tmp_path / "openapi.json").read_text())["paths"]
+
+
+async def test_save_spec_formats_yaml_only(tmp_path):
+    """save_spec with formats=[Format.YAML] writes only the .yaml file."""
+    app = Application()
+
+    @app.router.get("/dogs")
+    async def get_dogs():
+        return []
+
+    docs = OpenAPIHandler(info=Info("Dogs API", "1.0.0"))
+    docs.bind_app(app)
+    await app.start()
+
+    destination = str(tmp_path / "openapi.json")
+    docs.save_spec(destination, formats=[Format.YAML])
+
+    assert (tmp_path / "openapi.yaml").exists()
+    assert not (tmp_path / "openapi.json").exists()
+    assert "/dogs" in (tmp_path / "openapi.yaml").read_text()
+
+
+async def test_save_spec_formats_both_explicit(tmp_path):
+    """save_spec with formats=[Format.JSON, Format.YAML] writes both files."""
+    app = Application()
+
+    @app.router.get("/birds")
+    async def get_birds():
+        return []
+
+    docs = OpenAPIHandler(info=Info("Birds API", "1.0.0"))
+    docs.bind_app(app)
+    await app.start()
+
+    destination = str(tmp_path / "openapi.json")
+    docs.save_spec(destination, formats=[Format.JSON, Format.YAML])
+
+    assert (tmp_path / "openapi.json").exists()
+    assert (tmp_path / "openapi.yaml").exists()
+
+
+async def test_save_spec_creates_missing_directory(tmp_path):
+    """save_spec auto-creates the parent directory if it does not exist."""
+    app = Application()
+
+    @app.router.get("/fish")
+    async def get_fish():
+        return []
+
+    docs = OpenAPIHandler(info=Info("Fish API", "1.0.0"))
+    docs.bind_app(app)
+    await app.start()
+
+    nested_dir = tmp_path / "a" / "b" / "c"
+    assert not nested_dir.exists()
+
+    destination = str(nested_dir / "openapi.json")
+    docs.save_spec(destination)
+
+    assert (nested_dir / "openapi.json").exists()
+    assert (nested_dir / "openapi.yaml").exists()
+
+
+# ---------------------------------------------------------------------------
+# Tests for reload_spec
+# ---------------------------------------------------------------------------
+
+
+async def test_reload_spec_returns_false_when_no_spec_file():
+    """reload_spec returns False when no spec_file was configured."""
+    docs = OpenAPIHandler(info=Info("Test", "0.0.1"))
+    assert docs.reload_spec() is False
+
+
+async def test_reload_spec_loads_updated_content(tmp_path):
+    """reload_spec re-reads the files from disk when they have changed."""
+    import json as _json
+
+    # Step 1: bake the spec
+    app_bake = Application()
+
+    @app_bake.router.get("/v1")
+    async def get_v1():
+        return []
+
+    docs_bake = OpenAPIHandler(info=Info("Versioned API", "1.0.0"))
+    docs_bake.bind_app(app_bake)
+    await app_bake.start()
+    docs_bake.save_spec(str(tmp_path / "openapi.json"))
+
+    # Step 2: load the spec via a second handler
+    docs_runtime = OpenAPIHandler(
+        info=Info("Versioned API", "1.0.0"),
+        spec_file=str(tmp_path / "openapi.json"),
+    )
+    docs_runtime._load_spec_from_file(str(tmp_path / "openapi.json"))
+    original_json = docs_runtime._json_docs
+    assert b"/v1" in original_json
+
+    # Step 3: externally modify the spec file on disk
+    # Bake a different spec (with /v2) into the same location
+    app_bake2 = Application()
+
+    @app_bake2.router.get("/v2")
+    async def get_v2():
+        return []
+
+    docs_bake2 = OpenAPIHandler(info=Info("Versioned API", "2.0.0"))
+    docs_bake2.bind_app(app_bake2)
+    await app_bake2.start()
+    docs_bake2.save_spec(str(tmp_path / "openapi.json"))
+
+    # Step 4: reload_spec should pick up the new content
+    assert docs_runtime.reload_spec() is True
+    assert docs_runtime._json_docs != original_json
+    assert b"/v2" in docs_runtime._json_docs
+
+
+async def test_reload_spec_returns_false_when_files_missing(tmp_path):
+    """reload_spec returns False when the spec files do not exist on disk."""
+    docs = OpenAPIHandler(
+        info=Info("Test", "0.0.1"),
+        spec_file=str(tmp_path / "nonexistent.json"),
+    )
+    assert docs.reload_spec() is False
+
+
+# ---------------------------------------------------------------------------
+# Tests for watch_spec_file
+# ---------------------------------------------------------------------------
+
+
+async def test_watch_spec_file_reloads_on_change(tmp_path):
+    """watch_spec_file detects mtime changes and reloads the spec."""
+    import asyncio
+    import json as _json
+
+    # Bake initial spec
+    app_bake = Application()
+
+    @app_bake.router.get("/initial")
+    async def get_initial():
+        return []
+
+    docs_bake = OpenAPIHandler(info=Info("Watch API", "1.0.0"))
+    docs_bake.bind_app(app_bake)
+    await app_bake.start()
+    docs_bake.save_spec(str(tmp_path / "openapi.json"))
+
+    # Set up the runtime handler
+    docs_runtime = OpenAPIHandler(
+        info=Info("Watch API", "1.0.0"),
+        spec_file=str(tmp_path / "openapi.json"),
+    )
+    docs_runtime._load_spec_from_file(str(tmp_path / "openapi.json"))
+    assert b"/initial" in docs_runtime._json_docs
+
+    # Start the watcher with a short interval
+    watch_task = asyncio.create_task(docs_runtime.watch_spec_file(interval=0.1))
+
+    try:
+        # Let the watcher run at least one cycle to initialise last_mtime
+        await asyncio.sleep(0.2)
+
+        # Overwrite with a new spec (use a separate Router to avoid SharedRouterError)
+        from blacksheep.server.routing import Router as _Router
+
+        app_bake2 = Application(router=_Router())
+
+        @app_bake2.router.get("/updated")
+        async def get_updated():
+            return []
+
+        docs_bake2 = OpenAPIHandler(info=Info("Watch API", "2.0.0"))
+        docs_bake2.bind_app(app_bake2)
+        await app_bake2.start()
+        docs_bake2.save_spec(str(tmp_path / "openapi.json"))
+
+        # Wait enough time for the watcher to pick up the change
+        await asyncio.sleep(0.5)
+
+        assert b"/updated" in docs_runtime._json_docs
+    finally:
+        watch_task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await watch_task
+
+
+async def test_watch_spec_file_returns_immediately_when_no_spec_file():
+    """watch_spec_file is a no-op and returns immediately without spec_file."""
+    docs = OpenAPIHandler(info=Info("Test", "0.0.1"))
+    # Should not hang; returns immediately since there is no spec_file
+    await docs.watch_spec_file(interval=0.1)
+
+
 # region MultiFormatBodyBinder OpenAPI tests
 
 

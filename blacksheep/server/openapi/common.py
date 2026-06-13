@@ -7,6 +7,7 @@ OpenAPI Documentation v2 and v3 (currently only v3 is supported) from these type
 potentially in the future v4, if it will be so different from v3.
 """
 
+import asyncio
 import inspect
 import json
 import os
@@ -592,15 +593,21 @@ class APIDocsHandler(Generic[OpenAPIRootType], ABC):
             self._yaml_docs = fp.read()
         return True
 
-    def save_spec(self, destination: str) -> None:
+    def save_spec(
+        self,
+        destination: str,
+        formats: list[Format] | None = None,
+    ) -> None:
         """
         Saves the current in-memory OpenAPI specification to disk.
-        Both JSON and YAML variants are always written, regardless of the
-        extension given in *destination*.
 
-        This is meant to be used to "bake" the spec at build/CI time (without
-        ``PYTHONOPTIMIZE=2``) so that it can be loaded at runtime when docstrings
-        are stripped.
+        By default both JSON and YAML variants are written.  Pass *formats*
+        to restrict which files are produced::
+
+            docs.save_spec("openapi.json", formats=[Format.JSON])
+
+        The parent directory of *destination* is created automatically if it
+        does not exist.
 
         **Typical workflow**
 
@@ -636,7 +643,9 @@ class APIDocsHandler(Generic[OpenAPIRootType], ABC):
         Args:
             destination: file path with a ``.json`` or ``.yaml``/``.yml``
                 extension.  The companion format is written next to it
-                automatically.
+                automatically unless *formats* restricts the output.
+            formats: optional list of :class:`Format` values controlling which
+                file(s) to write.  Defaults to ``[Format.JSON, Format.YAML]``.
         """
         if not self._json_docs and not self._yaml_docs:
             raise RuntimeError(
@@ -644,11 +653,83 @@ class APIDocsHandler(Generic[OpenAPIRootType], ABC):
                 "Call save_spec() only after the application has started "
                 "(e.g. after asyncio.run(app.start()))."
             )
+        if formats is None:
+            formats = [Format.JSON, Format.YAML]
+
         json_path, yaml_path = self._get_spec_file_paths(destination)
-        with open(json_path, "wb") as fp:
-            fp.write(self._json_docs)
-        with open(yaml_path, "wb") as fp:
-            fp.write(self._yaml_docs)
+
+        if Format.JSON in formats:
+            os.makedirs(os.path.dirname(os.path.abspath(json_path)), exist_ok=True)
+            with open(json_path, "wb") as fp:
+                fp.write(self._json_docs)
+
+        if Format.YAML in formats:
+            os.makedirs(os.path.dirname(os.path.abspath(yaml_path)), exist_ok=True)
+            with open(yaml_path, "wb") as fp:
+                fp.write(self._yaml_docs)
+
+    def reload_spec(self) -> bool:
+        """
+        Reloads the OpenAPI specification from disk.
+
+        Uses the *spec_file* path that was provided at construction time (or
+        via the ``APP_SPEC_FILE`` environment variable).  Returns ``True`` when
+        both JSON and YAML files were found and re-read, ``False`` otherwise.
+
+        This is useful when the spec file has been updated externally (for
+        example by a CI pipeline or another process) and the running instance
+        needs to pick up the changes without a full restart.
+        """
+        spec_file = self._spec_file
+        if not spec_file:
+            return False
+        return self._load_spec_from_file(spec_file)
+
+    async def watch_spec_file(self, interval: int | float = 60) -> None:
+        """
+        Background coroutine that periodically checks whether the spec file
+        on disk has changed and, if so, reloads it automatically.
+
+        The check is based on the file's last-modified time (``mtime``).  The
+        coroutine runs indefinitely and is designed to be scheduled as an
+        ``asyncio.Task``::
+
+            task = asyncio.create_task(docs.watch_spec_file(interval=30))
+            # later ...
+            task.cancel()
+
+        Args:
+            interval: number of seconds between checks.  Defaults to ``60``.
+        """
+        spec_file = self._spec_file
+        if not spec_file:
+            return
+
+        json_path, yaml_path = self._get_spec_file_paths(spec_file)
+        last_mtime: float | None = None
+        last_size: int | None = None
+
+        while True:
+            try:
+                if os.path.isfile(json_path):
+                    stat = os.stat(json_path)
+                    current_mtime = stat.st_mtime
+                    current_size = stat.st_size
+                    if last_mtime is None:
+                        last_mtime = current_mtime
+                        last_size = current_size
+                    elif (
+                        current_mtime != last_mtime
+                        or current_size != last_size
+                    ):
+                        if self.reload_spec():
+                            last_mtime = current_mtime
+                            last_size = current_size
+            except (OSError, ValueError):
+                # File may be temporarily unavailable; skip this cycle.
+                pass
+
+            await asyncio.sleep(interval)
 
     async def build_docs(self, app: Application) -> None:
         spec_file = self._spec_file
