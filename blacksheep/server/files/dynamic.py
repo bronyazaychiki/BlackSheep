@@ -1,7 +1,7 @@
 import html
 import os
 from pathlib import Path
-from typing import Awaitable, Callable, Iterable, Sequence, Set
+from typing import Awaitable, Callable, Iterable, List, Sequence, Set, Union
 from urllib.parse import unquote
 
 from blacksheep import HTMLContent, Request, Response
@@ -11,6 +11,7 @@ from blacksheep.exceptions import NotFound
 from blacksheep.server.authorization import allow_anonymous
 from blacksheep.server.files import (
     DefaultFileOptions,
+    ETagProvider,
     FilePathInfo,
     get_default_extensions,
     get_response_for_file,
@@ -114,6 +115,7 @@ def get_response_for_resource_path(
     root_path: str,
     index_document: str | None,
     default_file_options: DefaultFileOptions | None = None,
+    etag_provider: ETagProvider | None = None,
 ) -> Response:
     resource_path = os.path.join(source_folder_name, tail)
 
@@ -159,6 +161,7 @@ def get_response_for_resource_path(
                     extensions,
                     root_path,
                     None,
+                    etag_provider=etag_provider,
                 )
 
                 if default_file_options:
@@ -172,10 +175,23 @@ def get_response_for_resource_path(
     if file_extension not in extensions:
         raise NotFound()
 
-    return get_response_for_file(files_handler, request, resource_path, cache_time)
+    return get_response_for_file(
+        files_handler, request, resource_path, cache_time, etag_provider=etag_provider
+    )
 
 
 ResponseCallback = Callable[[Request, Response], Awaitable[None]]
+
+
+def _normalize_async_callbacks(
+    value: Union[ResponseCallback, List[ResponseCallback], None],
+) -> List[ResponseCallback]:
+    """Normalize a single callback, a list, or None into a list."""
+    if value is None:
+        return []
+    if callable(value):
+        return [value]
+    return list(value)
 
 
 def get_files_route_handler(
@@ -188,10 +204,12 @@ def get_files_route_handler(
     index_document: str | None,
     fallback_document: str | None,
     default_file_options: DefaultFileOptions | None = None,
-    on_response: ResponseCallback | None = None,
+    on_response: Union[ResponseCallback, List[ResponseCallback], None] = None,
+    etag_provider: ETagProvider | None = None,
 ) -> Callable[[Request], Awaitable[Response]]:
     files_list_html = get_resource_file_content("fileslist.html")
     source_folder_full_path = os.path.abspath(str(source_folder_name))
+    callbacks = _normalize_async_callbacks(on_response)
 
     async def static_files_handler(request: Request) -> Response:
         assert request.route_values is not None, "Expects a route pattern with star *"
@@ -211,6 +229,7 @@ def get_files_route_handler(
                 root_path,
                 index_document,
                 default_file_options=default_file_options,
+                etag_provider=etag_provider,
             )
         except NotFound:
             if fallback_document is None:
@@ -229,13 +248,14 @@ def get_files_route_handler(
                 root_path,
                 None,
                 default_file_options=default_file_options,
+                etag_provider=etag_provider,
             )
 
             if default_file_options and index_document == fallback_document:
                 default_file_options.handle(request, response)
 
-        if on_response is not None:
-            await on_response(request, response)
+        for callback in callbacks:
+            await callback(request, response)
 
         return response
 
@@ -265,7 +285,8 @@ def serve_files_dynamic(
     fallback_document: str | None,
     anonymous_access: bool = True,
     default_file_options: DefaultFileOptions | None = None,
-    on_response: ResponseCallback | None = None,
+    on_response: Union[ResponseCallback, List[ResponseCallback], None] = None,
+    etag_provider: ETagProvider | None = None,
 ) -> None:
     """
     Configures a route to serve files dynamically, using the given files handler and
@@ -293,6 +314,7 @@ def serve_files_dynamic(
         fallback_document,
         default_file_options,
         on_response,
+        etag_provider=etag_provider,
     )
 
     if anonymous_access:

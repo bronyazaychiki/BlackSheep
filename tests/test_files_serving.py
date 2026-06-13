@@ -1243,3 +1243,284 @@ async def test_serve_files_on_response_callback_sets_csp_dynamically(
     response = app.response
     assert response.status == 200
     assert b"content-security-policy" in response.headers
+
+
+# ---------------------------------------------------------------------------
+# Tests for custom etag_provider
+# ---------------------------------------------------------------------------
+
+
+def _content_hash_etag(file_path: str, info: FileInfo) -> str:
+    """Example etag_provider that generates an ETag from file content hash."""
+    import hashlib
+
+    with open(file_path, "rb") as f:
+        return hashlib.sha256(f.read()).hexdigest()
+
+
+async def test_get_response_for_file_with_custom_etag_provider():
+    """A custom etag_provider should be used to generate the ETag header."""
+    file_path = get_file_path("example.txt")
+
+    response = get_response_for_file(
+        FilesHandler(),
+        Request("GET", b"/example", None),
+        file_path,
+        1200,
+        etag_provider=_content_hash_etag,
+    )
+
+    assert response.status == 200
+    etag = response.get_single_header(b"etag")
+    assert etag is not None
+
+    # The ETag should be a SHA256 hex digest (64 chars), not the default mtime
+    import hashlib
+
+    with open(file_path, "rb") as f:
+        expected_hash = hashlib.sha256(f.read()).hexdigest()
+    assert etag == expected_hash.encode()
+
+
+async def test_get_response_for_file_custom_etag_provider_304_not_modified():
+    """304 Not Modified should work correctly with a custom etag_provider."""
+    file_path = get_file_path("example.txt")
+
+    # First request: get the custom ETag
+    response = get_response_for_file(
+        FilesHandler(),
+        Request("GET", b"/example", None),
+        file_path,
+        1200,
+        etag_provider=_content_hash_etag,
+    )
+    assert response.status == 200
+    custom_etag = response.get_single_header(b"etag")
+
+    # Second request with If-None-Match: should return 304
+    response = get_response_for_file(
+        FilesHandler(),
+        Request("GET", b"/example", [(b"If-None-Match", custom_etag)]),
+        file_path,
+        1200,
+        etag_provider=_content_hash_etag,
+    )
+    assert response.status == 304
+
+
+async def test_get_response_for_file_custom_etag_if_range():
+    """If-Range header should compare against the custom ETag."""
+    file_path = get_file_path("example.txt")
+
+    # First request: get the custom ETag
+    response = get_response_for_file(
+        FilesHandler(),
+        Request("GET", b"/example", None),
+        file_path,
+        1200,
+        etag_provider=_content_hash_etag,
+    )
+    custom_etag = response.get_single_header(b"etag")
+
+    # Range request with matching If-Range: should return 206
+    response = get_response_for_file(
+        FilesHandler(),
+        Request(
+            "GET",
+            b"/example",
+            [(b"Range", b"bytes=0-10"), (b"If-Range", custom_etag)],
+        ),
+        file_path,
+        1200,
+        etag_provider=_content_hash_etag,
+    )
+    assert response.status == 206
+    body = await response.read()
+    assert body == b"Lorem ipsum"
+
+    # Range request with non-matching If-Range: should return 200
+    response = get_response_for_file(
+        FilesHandler(),
+        Request(
+            "GET",
+            b"/example",
+            [(b"Range", b"bytes=0-10"), (b"If-Range", b"stale-etag")],
+        ),
+        file_path,
+        1200,
+        etag_provider=_content_hash_etag,
+    )
+    assert response.status == 200
+
+
+async def test_serve_files_with_etag_provider(app: Application):
+    """serve_files should propagate etag_provider to all file responses."""
+    app.serve_files(
+        get_folder_path("files2"),
+        etag_provider=_content_hash_etag,
+    )
+
+    await app.start()
+
+    scope = get_example_scope("GET", "/index.html", [])
+    await app(scope, MockReceive(), MockSend())
+
+    response = app.response
+    assert response.status == 200
+    etag = response.get_single_header(b"etag")
+    assert etag is not None
+
+    # Verify it's a content hash, not the default mtime-based etag
+    import hashlib
+
+    with open(get_file_path("index.html", "files2"), "rb") as f:
+        expected_hash = hashlib.sha256(f.read()).hexdigest()
+    assert etag == expected_hash.encode()
+
+
+# ---------------------------------------------------------------------------
+# Tests for multiple on_response callbacks
+# ---------------------------------------------------------------------------
+
+
+async def test_default_file_options_multiple_on_response_callbacks(
+    files2_index_contents, app: Application
+):
+    """DefaultFileOptions should support a list of on_response callbacks."""
+    calls = []
+
+    def callback_a(request, response):
+        calls.append("a")
+        response.add_header(b"x-callback-a", b"yes")
+
+    def callback_b(request, response):
+        calls.append("b")
+        response.add_header(b"x-callback-b", b"yes")
+
+    def callback_c(request, response):
+        calls.append("c")
+        response.add_header(b"x-callback-c", b"yes")
+
+    index_options = DefaultFileOptions(
+        on_response=[callback_a, callback_b, callback_c],
+        cache_control=CacheControlHeaderValue(no_cache=True),
+    )
+
+    app.serve_files(get_folder_path("files2"), default_file_options=index_options)
+
+    await app.start()
+
+    scope = get_example_scope("GET", "/", [])
+    await app(scope, MockReceive(), MockSend())
+
+    response = app.response
+    assert response.status == 200
+    assert calls == ["a", "b", "c"]
+    assert response.get_single_header(b"x-callback-a") == b"yes"
+    assert response.get_single_header(b"x-callback-b") == b"yes"
+    assert response.get_single_header(b"x-callback-c") == b"yes"
+
+
+async def test_default_file_options_single_callback_backward_compat(
+    files2_index_contents, app: Application
+):
+    """DefaultFileOptions with a single Callable (old API) should still work."""
+    calls = []
+
+    def on_response(request, response):
+        calls.append("single")
+        response.add_header(b"x-single", b"yes")
+
+    index_options = DefaultFileOptions(on_response=on_response)
+
+    app.serve_files(get_folder_path("files2"), default_file_options=index_options)
+
+    await app.start()
+
+    scope = get_example_scope("GET", "/", [])
+    await app(scope, MockReceive(), MockSend())
+
+    response = app.response
+    assert response.status == 200
+    assert calls == ["single"]
+    assert response.get_single_header(b"x-single") == b"yes"
+
+
+async def test_serve_files_multiple_on_response_callbacks(app: Application):
+    """serve_files on_response should accept a list of async callbacks."""
+    calls = []
+
+    async def add_header_a(request, response):
+        calls.append("a")
+        response.add_header(b"x-multi-a", b"1")
+
+    async def add_header_b(request, response):
+        calls.append("b")
+        response.add_header(b"x-multi-b", b"2")
+
+    app.serve_files(
+        get_folder_path("files2"),
+        on_response=[add_header_a, add_header_b],
+    )
+
+    await app.start()
+
+    scope = get_example_scope("GET", "/index.html", [])
+    await app(scope, MockReceive(), MockSend())
+
+    response = app.response
+    assert response.status == 200
+    assert calls == ["a", "b"]
+    assert response.get_single_header(b"x-multi-a") == b"1"
+    assert response.get_single_header(b"x-multi-b") == b"2"
+
+
+async def test_serve_files_single_on_response_backward_compat(app: Application):
+    """serve_files on_response with a single Callable should still work."""
+    calls = []
+
+    async def add_header(request, response):
+        calls.append("single")
+        response.add_header(b"x-single-async", b"yes")
+
+    app.serve_files(
+        get_folder_path("files2"),
+        on_response=add_header,
+    )
+
+    await app.start()
+
+    scope = get_example_scope("GET", "/index.html", [])
+    await app(scope, MockReceive(), MockSend())
+
+    response = app.response
+    assert response.status == 200
+    assert calls == ["single"]
+    assert response.get_single_header(b"x-single-async") == b"yes"
+
+
+async def test_serve_files_multiple_callbacks_with_fallback(app: Application):
+    """Multiple on_response callbacks should fire on fallback document too."""
+    calls = []
+
+    async def cb1(request, response):
+        calls.append("cb1")
+
+    async def cb2(request, response):
+        calls.append("cb2")
+
+    app.serve_files(
+        get_folder_path("files2"),
+        fallback_document="index.html",
+        on_response=[cb1, cb2],
+    )
+
+    await app.start()
+
+    # Hit a non-existent path to trigger fallback
+    scope = get_example_scope("GET", "/some-spa-route", [])
+    await app(scope, MockReceive(), MockSend())
+
+    response = app.response
+    assert response.status == 200
+    assert calls == ["cb1", "cb2"]

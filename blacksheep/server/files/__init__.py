@@ -1,7 +1,7 @@
 import uuid
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
-from typing import AsyncIterable, Callable, Set, TypedDict
+from typing import AsyncIterable, Callable, List, Set, TypedDict, Union
 
 from blacksheep import Request, Response, StreamedContent
 from blacksheep.common.files.asyncfs import FilesHandler
@@ -18,6 +18,25 @@ class FilePathInfo(TypedDict):
     is_dir: bool
 
 
+# Type alias for custom ETag generation:
+# receives the file path and FileInfo, returns an ETag string.
+ETagProvider = Callable[[str, FileInfo], str]
+
+# A response callback can be sync or async.
+ResponseCallback = Callable[[Request, Response], None]
+
+
+def _normalize_callbacks(
+    value: Union[ResponseCallback, List[ResponseCallback], None],
+) -> List[ResponseCallback]:
+    """Normalize a single callback, a list, or None into a list."""
+    if value is None:
+        return []
+    if callable(value):
+        return [value]
+    return list(value)
+
+
 @dataclass
 class DefaultFileOptions:
     """
@@ -25,14 +44,25 @@ class DefaultFileOptions:
     clients.
     """
 
-    on_response: Callable[[Request, Response], None] | None = None
+    on_response: Union[
+        ResponseCallback, List[ResponseCallback], None
+    ] = None
     cache_control: CacheControlHeaderValue | None = None
+    etag_provider: ETagProvider | None = None
+
+    # Internal normalized list of callbacks; populated in __post_init__.
+    _on_response_callbacks: List[ResponseCallback] = field(
+        default_factory=list, init=False, repr=False
+    )
+
+    def __post_init__(self):
+        self._on_response_callbacks = _normalize_callbacks(self.on_response)
 
     def handle(self, request: Request, response: Response):
         if self.cache_control:
             response.set_header(b"cache-control", self.cache_control.value)
-        if self.on_response:
-            self.on_response(request, response)
+        for callback in self._on_response_callbacks:
+            callback(request, response)
 
 
 def _get_content_range_value(part: RangePart, file_size: int) -> bytes:
@@ -169,13 +199,16 @@ def _validate_range(requested_range: Range, file_size: int) -> None:
         raise RangeNotSatisfiable()
 
 
-def is_requested_range_actual(request: Request, info: FileInfo) -> bool:
+def is_requested_range_actual(
+    request: Request, info: FileInfo, current_etag: bytes | None = None
+) -> bool:
     if_range = request.get_first_header(b"if-range")
 
     if not if_range:
         return True
 
-    return if_range == info.etag.encode() or if_range == info.modified_time.encode()
+    etag_to_compare = current_etag if current_etag is not None else info.etag.encode()
+    return if_range == etag_to_compare or if_range == info.modified_time.encode()
 
 
 def get_default_extensions() -> Set[str]:
@@ -217,11 +250,15 @@ def get_response_for_file(
     resource_path: str,
     cache_time: int,
     info: FileInfo | None = None,
+    etag_provider: ETagProvider | None = None,
 ) -> Response:
     if info is None:
         info = FileInfo.from_path(resource_path)
 
-    current_etag = info.etag.encode()
+    if etag_provider is not None:
+        current_etag = etag_provider(resource_path, info).encode()
+    else:
+        current_etag = info.etag.encode()
     previous_etag = request.if_none_match
 
     # is the client requesting a Range of bytes?
@@ -260,7 +297,7 @@ def get_response_for_file(
     status = 200
     mime = get_mime_type_from_name(resource_path).encode()
 
-    if requested_range and is_requested_range_actual(request, info):
+    if requested_range and is_requested_range_actual(request, info, current_etag):
         # NB: the method can only be GET for range requests, so it cannot
         # happen to have response 206 partial content with HEAD
         status = 206
