@@ -44,14 +44,38 @@ class GzipMiddleware:
         min_size: int = 500,
         comp_level: int = 5,
         handled_types: Iterable[bytes] | None = None,
+        skip_content_types: Iterable[bytes] | None = None,
         executor: Executor | None = None,
     ):
         self.min_size = min_size
-        self.comp_level = comp_level
+        self._comp_level = self._validate_comp_level(comp_level)
         self._executor = executor
 
         if handled_types is not None:
             self.handled_types = self._normalize_types(handled_types)
+
+        if skip_content_types is not None:
+            self.skip_content_types: list[bytes] = self._normalize_types(
+                skip_content_types
+            )
+        else:
+            self.skip_content_types: list[bytes] = []
+
+    @property
+    def comp_level(self) -> int:
+        return self._comp_level
+
+    @comp_level.setter
+    def comp_level(self, value: int) -> None:
+        self._comp_level = self._validate_comp_level(value)
+
+    @staticmethod
+    def _validate_comp_level(value: int) -> int:
+        if not isinstance(value, int) or not (0 <= value <= 9):
+            raise ValueError(
+                f"comp_level must be an integer between 0 and 9, got {value!r}"
+            )
+        return value
 
     def _normalize_types(self, types: Iterable[bytes]) -> list[bytes]:
         """
@@ -65,14 +89,22 @@ class GzipMiddleware:
                 normalized_types.append(_type)
         return normalized_types
 
+    def _is_handled_type(self, content_type) -> bool:
+        if content_type is None:
+            return False
+        content_type = content_type.lower()
+        return any(_type in content_type for _type in self.handled_types)
+
+    def _is_skipped_type(self, content_type) -> bool:
+        if content_type is None:
+            return False
+        content_type = content_type.lower()
+        return any(_type in content_type for _type in self.skip_content_types)
+
     def should_handle(self, request: Request, response: Response) -> bool:
         """
         Returns True if the response should be compressed.
         """
-
-        def _is_handled_type(content_type) -> bool:
-            content_type = content_type.lower()
-            return any(_type in content_type for _type in self.handled_types)
 
         def is_handled_encoding() -> bool:
             return b"gzip" in (request.get_first_header(b"accept-encoding") or b"")
@@ -81,15 +113,18 @@ class GzipMiddleware:
             if response is None or response.content is None:
                 return False
 
+            if response.content.type is None:
+                return False
+
+            if self._is_skipped_type(response.content.type):
+                return False
+
             body_pass: bool = (
                 response.content.body is not None
                 and len(response.content.body) > self.min_size
             )
 
-            content_type_pass: bool = (
-                response.content.type is not None
-                and _is_handled_type(response.content.type)
-            )
+            content_type_pass: bool = self._is_handled_type(response.content.type)
 
             return body_pass and content_type_pass
 
